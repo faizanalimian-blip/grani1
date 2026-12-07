@@ -260,3 +260,88 @@ export const processKw7PipelineCron = webMethod(
         return { success: true, processedCount, mode, batchNumber, totalBatches };
     }
 );
+
+// ── ONE-OFF: clean the two listings the client reported ───────────────────────
+// The hourly job above never reaches them (it only looks at 50 properties).
+// Run fixClientListings from the editor's test panel (no input needed), and run it
+// again until "remaining" is 0. It only touches these two properties.
+const CLIENT_REPORTED_LISTINGS = [
+    'febe0c84-4ae2-41b7-91f3-e1f4a36bd214',
+    '7a2ed8e3-1f3b-4868-9a88-0e0e5c582a7d'
+];
+const PHOTOS_PER_RUN = 10; // processed at the same time, so one run fits the time limit
+
+const wixMediaUrl = slug => `https://static.wixstatic.com/media/${slug}`;
+
+// Detect, and if there is a logo remove it and copy the clean file into Wix Media.
+// Throws on any problem, so a failed photo stays pending instead of being marked done.
+async function cleanPhoto(img, deadline, elevatedImport) {
+    const url = wixMediaUrl(img.slug);
+    if (!(await detectWatermark(url, deadline))) {
+        return { ...img, hasWatermark: false, isWatermarkRemoved: true };
+    }
+
+    const cleanedUrl = await removeWatermark(url, deadline);
+    if (!cleanedUrl) throw new Error('Pixelbin returned no cleaned image');
+
+    const importResult = await elevatedImport(/** @type {any} */ ([{ url: cleanedUrl, mediaType: 'IMAGE' }]));
+    const imported = importResult.results[0];
+    if (!imported.itemMetadata?.success) throw new Error('Could not import the cleaned image into Wix Media');
+
+    const newFileId = imported.item._id;
+    return {
+        ...img, slug: newFileId,
+        src: `wix:image://v1/${newFileId}/_.jpg#originWidth=1920&originHeight=1080`,
+        previousSlug: img.slug, // the watermarked file, in case we need to go back
+        hasWatermark: true, isWatermarkRemoved: true
+    };
+}
+
+export const fixClientListings = webMethod(
+    Permissions.Admin,
+    async () => {
+        const deadline = Date.now() + 40 * 1000;
+        const elevatedImport = elevate(files.bulkImportFile);
+        const readFresh = id => wixData.get('Properties', id, { suppressAuth: true, consistentRead: true });
+
+        const properties = (await Promise.all(CLIENT_REPORTED_LISTINGS.map(readFresh))).filter(Boolean);
+
+        const queue = [];
+        for (const property of properties) {
+            (property.gallery || []).forEach((img, i) => {
+                if (img.slug && img.isWatermarkRemoved !== true) queue.push({ property, img, photo: i + 1 });
+            });
+        }
+
+        const results = await Promise.all(queue.slice(0, PHOTOS_PER_RUN).map(async job => {
+            try {
+                return { ...job, updated: await cleanPhoto(job.img, deadline, elevatedImport) };
+            } catch (err) {
+                return { ...job, error: err.message };
+            }
+        }));
+
+        // One write per property, on a fresh copy, replacing only the photos processed here.
+        for (const { _id } of properties) {
+            const done = results.filter(r => r.updated && r.property._id === _id);
+            if (done.length === 0) continue;
+            const fresh = await readFresh(_id);
+            const gallery = (fresh.gallery || []).map(img => done.find(r => r.img.slug === img.slug)?.updated || img);
+            await wixData.update('Properties', { ...fresh, gallery }, { suppressAuth: true });
+        }
+
+        const remaining = queue.length - results.filter(r => r.updated).length;
+        log('CLIENT_FIX', `processed ${results.length}, remaining ${remaining}`);
+
+        return {
+            remaining,
+            photos: results.map(r => ({
+                listing: r.property.kwRef,
+                photo: r.photo,
+                result: r.error ? `not done: ${r.error}` : r.updated.hasWatermark ? 'logo removed' : 'no logo found',
+                before: wixMediaUrl(r.img.slug),
+                after: r.updated ? wixMediaUrl(r.updated.slug) : null
+            }))
+        };
+    }
+);
